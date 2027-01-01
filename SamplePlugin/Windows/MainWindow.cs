@@ -99,64 +99,15 @@ public class MainWindow : Window, IDisposable
     private string missionEventReport = "Aguardando captura de eventos.";
     private int macroPart = 0;
     // Executor: uma habilidade por vez, com confirmacao antes do proximo envio.
-    private bool showExecutorDetails;
-    private bool automaticMode;
-    private bool automaticWasStarted;
-    private string automaticLastState = "Aguardando inicio.";
-    private string executorStopReason = "Nenhuma parada registrada.";
-    private readonly Queue<string> executorTransitionLog = new();
-    private void RecordExecutorTransition(string reason)
-    {
-        string line = $"{DateTime.UtcNow:O} | {reason} | automatic={automaticMode}, " +
-            $"monitor={executorMonitoring}, paused={executorPaused}, pending={singleActionPending}, " +
-            $"lock={singleActionSafetyLock}, tracker={raphaelTracker.Active}, " +
-            $"step={raphaelTracker.Step}, diverged={raphaelTracker.Diverged}, " +
-            $"resync={raphaelTracker.NeedsResync}, finished={raphaelTracker.Finished}";
-        executorTransitionLog.Enqueue(line);
-        while (executorTransitionLog.Count > 30) executorTransitionLog.Dequeue();
-        executorStopReason = reason;
-    }
+    private readonly MacroRunner macroRunner;
+    private string macroRecipeKey = "";
+    private string autoSolveKey = "";
+    private bool autoRunHandled;
 
-    private DateTime automaticNextSendAt;
-    private const double AutomaticStepDelaySeconds = 1.2;
-    private string actionAttemptDiagnostics = "Nenhuma tentativa registrada.";
-    // Read-only evidence; never used for automatic confirmation.
-    private HashSet<uint> actionStatusesBefore = new();
-    private string actionNameForStatusDiagnostic = "";
-    private string DescribeStatusChanges()
-    {
-        var player = Plugin.ObjectTable.LocalPlayer;
-        if (player is null) return "Status: personagem indisponivel.";
-        var current = new HashSet<uint>();
-        foreach (var effect in player.StatusList)
-            if (effect.StatusId != 0) current.Add(effect.StatusId);
-        var added = current.Except(actionStatusesBefore).OrderBy(x => x).ToArray();
-        var removed = actionStatusesBefore.Except(current).OrderBy(x => x).ToArray();
-        return $"Status antes/depois ({actionNameForStatusDiagnostic}): " +
-            $"novos=[{string.Join(",", added)}]; removidos=[{string.Join(",", removed)}]. " +
-            "Somente diagnostico; nao confirma a habilidade.";
-    }
-
-    private uint trainedPerfectionStatusId;
-    private bool trainedPerfectionBuffWasAbsent;
-    private bool trainedPerfectionConfirmationPending;
-    private DateTime trainedPerfectionObservedAt;
-    private int trainedPerfectionObservedFrames;
-    private bool singleActionPending;
-    private bool singleActionSafetyLock;
-    private int singleActionConfirmedCount;
-    private int singleActionStep = -1;
-    private DateTime singleActionSentAt;
-    private string singleActionReport = "Nenhuma habilidade enviada pelo teste.";
-    private bool executorMonitoring;
-    private bool executorPaused;
-    private string executorRecipeKey = "";
-    private string executorMessage = "Aguardando uma rotacao do Raphael.";
-
-
-    public MainWindow(Plugin plugin) : base("CosmicCraft v0.9.43.0###CosmicCraftMain")
+    public MainWindow(Plugin plugin) : base("CosmicCraft v0.9.44.0###CosmicCraftMain")
     {
         owner = plugin;
+        macroRunner = new MacroRunner(TryUseCraftingAction);
        Size = new Vector2(720, 365);
         SizeCondition = ImGuiCond.FirstUseEver;
     }
@@ -164,9 +115,7 @@ public class MainWindow : Window, IDisposable
     public void Dispose()
     {
         raphaelCancel?.Cancel();
-        executorMonitoring = false;
-        automaticMode = false;
-        singleActionPending = false;
+        macroRunner.Stop("Plugin descarregado.");
         chatReader.Dispose();
     }
 
@@ -268,6 +217,8 @@ ImGui.Spacing();
             raphaelResult = null;
             raphaelRecipeKey = "";
             lastAutomaticCacheLookupKey = "";
+            autoSolveKey = "";
+            autoRunHandled = false;
             raphaelTracker.Reset();
             lastRecipeKey = recipeKey;
             lastAutoPlanKey = "";
@@ -432,7 +383,7 @@ ImGui.Spacing();
                 }
             }
             ImGui.SameLine();
-            ImGui.TextDisabled("CosmicCraft v0.9.43.0");
+            ImGui.TextDisabled("CosmicCraft v0.9.44.0");
         }
         ImGui.Separator();
         if (ImGui.CollapsingHeader(T("Raphael e qualidade")))
@@ -602,16 +553,22 @@ ImGui.Spacing();
         var table = levels?.FirstOrDefault(x => x.ClassJobLevel == level);
         bool hasTable = levels?.Any(x => x.ClassJobLevel == level) == true;
         int tableId = table.HasValue ? (int)table.Value.RowId : 0;
-        bool atStart = state.Progress == 0 && state.Quality == 0 &&
-                       state.Durability == state.MaxDurability && state.Cp == state.MaxCp;
+        bool atStart = IsAtFirstStep(state);
         bool valid = atStart && hasTable && state.MaxProgress > 0 && state.MaxQuality > 0 &&
                      state.MaxDurability > 0 && state.MaxCp > 0 && craftsmanship > 0 && control > 0;
         string cacheKey = RaphaelSuggestionCache.MakeKey(lastRecipeKey, level, tableId,
             state.MaxProgress, state.MaxQuality, state.MaxDurability,
             craftsmanship, control, state.MaxCp, state.Quality, raphaelManipulation);
+        // Mesma receita com outra qualidade inicial ou atributos: a rotacao antiga nao serve.
+        if (valid && !macroRunner.Running && raphaelTask is null &&
+            raphaelResult is { Success: true } && raphaelCacheKey != cacheKey)
+        {
+            raphaelResult = null;
+            lastAutomaticCacheLookupKey = "";
+        }
         // Uma unica consulta por combinacao exata de receita, atributos e configuracao.
         // Nunca carregar uma rotacao enquanto a sintese ja esta em andamento.
-        if (valid && !executorMonitoring && raphaelTask is null &&
+        if (valid && !macroRunner.Running && raphaelTask is null &&
             (raphaelResult is not { Success: true } || raphaelRecipeKey != lastRecipeKey) &&
             cacheKey != lastAutomaticCacheLookupKey)
         {
@@ -628,7 +585,7 @@ ImGui.Spacing();
                 raphaelStatus = "Rotacao conhecida carregada automaticamente. Confira antes de executar.";
             }
         }
-        if (valid && !executorMonitoring &&
+        if (valid && !macroRunner.Running &&
             (raphaelResult is not { Success: true } || raphaelRecipeKey != lastRecipeKey) &&
             ImGui.Button(T("Tentar carregar rotacao salva")))
         {
@@ -647,21 +604,10 @@ ImGui.Spacing();
         if (!valid && raphaelResult is not { Success: true })
             ImGui.TextDisabled(T("Abra uma sintese no passo 1 para calcular."));
         if (busy) ImGui.Text(T("Raphael calculando..."));
-        if (!busy && valid && !executorMonitoring &&
+        if (!busy && valid && !macroRunner.Running &&
             ImGui.Button(T("Calcular rotacao"), new Vector2(-1f, 30f)))
         {
-            raphaelCancel?.Dispose();
-            raphaelCancel = new CancellationTokenSource();
-            raphaelResult = null;
-            raphaelTracker.Reset();
-            raphaelRecipeKey = lastRecipeKey;
-            raphaelCacheKey = cacheKey;
-            raphaelStatus = "Calculando...";
-            var request = new RaphaelBridge.Request(raphaelPath, tableId,
-                state.MaxProgress, state.MaxQuality, state.MaxDurability,
-                level, craftsmanship, control, state.MaxCp, state.Quality,
-                false, raphaelManipulation);
-            raphaelTask = RaphaelBridge.SolveAsync(request, raphaelCancel.Token);
+            StartSolve(state, cacheKey, tableId, level, craftsmanship, control);
         }
         if (busy && ImGui.Button(T("Cancelar calculo"), new Vector2(-1f, 30f)))
             raphaelCancel?.Cancel();
@@ -683,6 +629,23 @@ ImGui.Spacing();
             catch (Exception ex) { raphaelStatus = ex.Message; raphaelResult = null; }
             raphaelTask = null;
         }
+        var config = owner.Configuration;
+        if (valid && (config.AutoGenerate || config.AutoExecute) && !macroRunner.Running &&
+            raphaelTask is null && autoSolveKey != cacheKey &&
+            (raphaelResult is not { Success: true } || raphaelRecipeKey != lastRecipeKey))
+        {
+            autoSolveKey = cacheKey; // uma tentativa por combinacao, mesmo se falhar
+            StartSolve(state, cacheKey, tableId, level, craftsmanship, control);
+        }
+        // No maximo um disparo por sintese: Parar nao reinicia sozinho.
+        if (valid && config.AutoExecute && !autoRunHandled &&
+            raphaelResult is { Success: true } ready && raphaelRecipeKey == lastRecipeKey &&
+            raphaelCacheKey == cacheKey)
+        {
+            autoRunHandled = true;
+            StartMacro(ready.Actions);
+        }
+        DrawAutomationOptions();
         if (raphaelResult is { Success: true } result && raphaelRecipeKey == lastRecipeKey)
         {
             DrawRaphaelMacros(result.Actions, state);
@@ -709,7 +672,7 @@ ImGui.Spacing();
             T("AUTOMATICO"));
         // Folga vertical apos o titulo: os controles nao encostam na divisoria.
         ImGui.Dummy(new Vector2(0f, 14f));
-        DrawExecutorMonitor(actions, state);
+        DrawMacroRunner(actions, state);
 
         ImGui.NextColumn();
         ImGui.TextColored(
@@ -744,147 +707,138 @@ ImGui.Spacing();
         ImGui.Columns(1);
     }
 
-    // Atualizacao independente da janela ImGui. Somente leitura do estado do jogo.
-    // Nenhuma habilidade e enviada nesta etapa.
+    // Chamado a cada frame do jogo, mesmo com a janela fechada.
     public void UpdateMonitoringFrame()
     {
-        if (!executorMonitoring && !raphaelTracker.Active) return;
-        if (Plugin.ClientState.TerritoryType != 1319)
-        {
-            StopMonitoring("Monitor interrompido: fora da Cosmic Exploration.");
-            return;
-        }
         var addon = Plugin.GameGui.GetAddonByName("Synthesis");
-        if (addon.IsNull || !addon.IsReady || !addon.IsVisible ||
-            !SynthesisReader.TryRead(addon, out var data))
+        if (Plugin.ClientState.TerritoryType != 1319 || addon.IsNull || !addon.IsReady ||
+            !addon.IsVisible || !SynthesisReader.TryRead(addon, out var data))
         {
-            StopMonitoring("Monitor interrompido: sintese indisponivel.");
+            macroRunner.Stop("Macro encerrada: a sintese foi fechada.");
+            ClearActiveState(); // a proxima sintese (ex.: 2a receita da missao) comeca do zero
             return;
         }
         int jobId = (int)Plugin.PlayerState.ClassJob.RowId;
         string key = $"{jobId}|{data.RecipeName}|{data.MaxProgress}|{data.MaxDurability}";
-        if (key != lastRecipeKey || (executorMonitoring && key != executorRecipeKey))
-        {
-            StopMonitoring("Monitor interrompido: receita ou profissao alterada.");
-            return;
-        }
+        if (macroRunner.Running && key != macroRecipeKey)
+            macroRunner.Stop("Macro interrompida: receita ou profissao alterada.");
+        macroRunner.Update();
+
+        // Acompanhamento detalhado (somente leitura) do painel avancado.
+        if (!raphaelTracker.Active || key != lastRecipeKey) return;
         var player = Plugin.ObjectTable.LocalPlayer;
-        int cp = player is null ? 0 : (int)player.CurrentCp;
-        int maxCp = player is null ? 0 : (int)player.MaxCp;
-        var state = new CraftingState
+        UpdateRaphaelTracking(new CraftingState
         {
             Progress = data.Progress, MaxProgress = data.MaxProgress,
             Quality = data.Quality, MaxQuality = maxQuality,
             Durability = data.Durability, MaxDurability = data.MaxDurability,
-            Cp = cp, MaxCp = maxCp
-        };
-        UpdateRaphaelTracking(state);
-        CheckTrainedPerfectionConfirmation(state);
-        UpdateExecutorMonitor();
-        if (singleActionPending)
+            Cp = player is null ? 0 : (int)player.CurrentCp,
+            MaxCp = player is null ? 0 : (int)player.MaxCp
+        });
+    }
+
+    // Envia uma linha da macro. false = o jogo nao aceitou agora.
+    private unsafe bool TryUseCraftingAction(string action)
+    {
+        string wanted = NormalizeActionName(action);
+        int jobId = (int)Plugin.PlayerState.ClassJob.RowId;
+        int level = (int)Plugin.PlayerState.Level;
+        var candidates = new List<(uint Id, FFXIVClientStructs.FFXIV.Client.Game.ActionType Type, int Level)>();
+        var general = Plugin.DataManager.GetExcelSheet<Lumina.Excel.Sheets.Action>();
+        var crafting = Plugin.DataManager.GetExcelSheet<Lumina.Excel.Sheets.CraftAction>();
+        if (general is not null)
+            foreach (var row in general)
+                if (NormalizeActionName(row.Name.ToString()) == wanted &&
+                    TryGetJobId(row, out int rowJob) && rowJob == jobId)
+                    candidates.Add((row.RowId, FFXIVClientStructs.FFXIV.Client.Game.ActionType.Action, ReadRequiredLevel(row)));
+        if (crafting is not null)
+            foreach (var row in crafting)
+                if (NormalizeActionName(row.Name.ToString()) == wanted &&
+                    TryGetJobId(row, out int rowJob) && rowJob == jobId)
+                    candidates.Add((row.RowId, FFXIVClientStructs.FFXIV.Client.Game.ActionType.CraftAction, ReadRequiredLevel(row)));
+        if (candidates.Count != 1 || candidates[0].Level < 1 || candidates[0].Level > level)
         {
-            if (raphaelTracker.Active && raphaelTracker.Step > singleActionStep)
-            {
-                actionAttemptDiagnostics += $"\nConfirmacao: rastreador avancou de {singleActionStep} para {raphaelTracker.Step}.";
-                actionAttemptDiagnostics += "\n" + DescribeStatusChanges();
-                singleActionPending = false;
-                trainedPerfectionConfirmationPending = false;
-                singleActionConfirmedCount++;
-                automaticLastState = $"Confirmado passo {raphaelTracker.Step}.";
-                singleActionReport = automaticMode
-                    ? $"Passo {raphaelTracker.Step} confirmado; aguardando intervalo para a proxima acao."
-                    : $"Passo {raphaelTracker.Step} confirmado. Clique novamente para solicitar a proxima habilidade.";
-                automaticNextSendAt = DateTime.UtcNow.AddSeconds(AutomaticStepDelaySeconds);
-            }
-            else if (!executorMonitoring || raphaelTracker.Diverged || raphaelTracker.NeedsResync)
-            {
-                actionAttemptDiagnostics += $"\nBloqueio: perda de sincronizacao. Diverged={raphaelTracker.Diverged}; NeedsResync={raphaelTracker.NeedsResync}.";
-                RecordExecutorTransition("Bloqueio: perda de sincronizacao.");
-                singleActionPending = false;
-                singleActionSafetyLock = true;
-                automaticMode = false;
-                automaticWasStarted = false;
-                automaticLastState = "Bloqueado: perda de sincronizacao.";
-                executorPaused = true;
-                singleActionReport = "[BLOQUEADO] Perda de sincronizacao. Pare o monitor e reinicie uma nova fabricacao.";
-            }
-            else if ((DateTime.UtcNow - singleActionSentAt).TotalSeconds > 12)
-            {
-                actionAttemptDiagnostics += $"\nBloqueio: timeout de confirmacao apos {(DateTime.UtcNow - singleActionSentAt).TotalSeconds:F1}s.";
-                actionAttemptDiagnostics += "\n" + DescribeStatusChanges();
-                actionAttemptDiagnostics +=
-                    $"\nRastreador: {raphaelTracker.DetectionStatus}; " +
-                    $"evento recente: {raphaelTracker.LastDetected}; " +
-                    $"mudancas UI={raphaelTracker.StateTransitions}; " +
-                    $"eventos chat={raphaelTracker.ChatEvents}.";
-                RecordExecutorTransition("Bloqueio: timeout de confirmacao.");
-                singleActionPending = false;
-                executorPaused = true;
-                singleActionSafetyLock = true;
-                automaticMode = false;
-                automaticWasStarted = false;
-                automaticLastState = "Bloqueado: tempo limite.";
-                singleActionReport = "[BLOQUEADO] Tempo limite sem confirmacao. Nao sera permitido reenviar nesta fabricacao.";
-            }
+            Plugin.Log.Warning($"[CosmicCraft] ID ausente, ambiguo ou nivel insuficiente: {action}");
+            return false;
         }
-        if (automaticMode && executorMonitoring && !executorPaused && !singleActionPending &&
-            !singleActionSafetyLock && raphaelTracker.Active && !raphaelTracker.Finished &&
-            !raphaelTracker.Diverged && !raphaelTracker.NeedsResync &&
-            DateTime.UtcNow >= automaticNextSendAt)
+        var manager = FFXIVClientStructs.FFXIV.Client.Game.ActionManager.Instance();
+        if (manager == null) return false;
+        var (id, type, _) = candidates[0];
+        return manager->GetActionStatus(type, id) == 0 && manager->UseAction(type, id);
+    }
+
+    private void StartMacro(string[] actions)
+    {
+        if (!macroRunner.Start(actions)) return;
+        macroRecipeKey = lastRecipeKey;
+        raphaelTracker.Reset();
+    }
+
+    private void DrawMacroRunner(string[] actions, CraftingState state)
+    {
+        if (!macroRunner.Running)
         {
-            if (raphaelResult is { Success: true } activeResult &&
-                raphaelRecipeKey == lastRecipeKey && executorRecipeKey == lastRecipeKey)
-            {
-                // Usa exatamente o mesmo caminho validado na v0.9.20.
-                TrySendSingleAction(activeResult.Actions);
-                // Uma falha de envio nunca provoca repeticao automatica.
-                if (!singleActionPending)
-                {
-                    RecordExecutorTransition("Bloqueio: TrySendSingleAction nao iniciou uma acao. " + singleActionReport);
-                    automaticMode = false;
-                    executorPaused = true;
-                    singleActionSafetyLock = true;
-                    actionAttemptDiagnostics += "\nExecutor interrompido sem novo envio. Motivo: " + singleActionReport;
-                    singleActionReport = "[BLOQUEADO] Envio automatico nao confirmado/recusado: " + singleActionReport;
-                }
-            }
-            else
-            {
-                RecordExecutorTransition("Bloqueio: rotacao Raphael mudou durante a execucao.");
-                automaticMode = false;
-                executorPaused = true;
-                singleActionSafetyLock = true;
-                singleActionReport = "[BLOQUEADO] Rotacao Raphael mudou durante a execucao.";
-            }
+            bool canStart = IsAtFirstStep(state) && lastRecipeKey.Length > 0;
+            if (!canStart) ImGui.BeginDisabled();
+            if (ImGui.Button(T("Iniciar automatico"), new Vector2(-1, 32))) StartMacro(actions);
+            if (!canStart) ImGui.EndDisabled();
         }
-        if (raphaelTracker.Finished && automaticWasStarted)
+        else
         {
-            RecordExecutorTransition("Rotacao confirmada.");
-            automaticMode = false;
-            automaticWasStarted = false;
-            automaticLastState = "Rotacao confirmada. Verifique a conclusao da sintese no jogo.";
-            singleActionReport = automaticLastState;
+            float width = Math.Max(80f,
+                (ImGui.GetContentRegionAvail().X - ImGui.GetStyle().ItemSpacing.X) / 2f);
+            if (ImGui.Button(T(macroRunner.Paused ? "Continuar" : "Pausar"), new Vector2(width, 30f)))
+                macroRunner.TogglePause();
+            ImGui.SameLine();
+            if (ImGui.Button(T("Parar"), new Vector2(width, 30f)))
+                macroRunner.Stop("Interrompido pelo usuario.");
         }
-        else if (automaticMode && !executorMonitoring)
+        if (macroRunner.Total > 0 && macroRecipeKey == lastRecipeKey)
         {
-            RecordExecutorTransition("Automatico interrompido: monitor indisponivel.");
-            automaticMode = false;
-            automaticLastState = "Interrompido: monitoramento indisponivel.";
+            ImGui.Text($"{macroRunner.Line}/{macroRunner.Total}");
+            if (macroRunner.Running && macroRunner.CurrentAction.Length > 0)
+                ImGui.TextWrapped(T("Proxima habilidade") + ": " + macroRunner.CurrentAction);
+        }
+        ImGui.TextWrapped(macroRunner.Status);
+    }
+
+    private static bool IsAtFirstStep(CraftingState state) =>
+        // A qualidade fica de fora: a 2a receita de uma missao pode comecar com
+        // qualidade herdada do item fabricado na 1a.
+        state.Progress == 0 && state.Durability == state.MaxDurability && state.Cp == state.MaxCp;
+
+    private void DrawAutomationOptions()
+    {
+        var config = owner.Configuration;
+        bool generate = config.AutoGenerate;
+        if (ImGui.Checkbox(T("Gerar macro ao abrir a sintese"), ref generate))
+        {
+            config.AutoGenerate = generate;
+            config.Save();
+        }
+        bool execute = config.AutoExecute;
+        if (ImGui.Checkbox(T("Executar automaticamente"), ref execute))
+        {
+            config.AutoExecute = execute;
+            config.Save();
         }
     }
 
-    private void StopMonitoring(string reason)
+    private void StartSolve(CraftingState state, string cacheKey, int tableId, int level,
+        int craftsmanship, int control)
     {
-        RecordExecutorTransition(reason);
-        executorMonitoring = false;
-        automaticMode = false;
-        automaticWasStarted = false;
-        automaticLastState = reason;
-        singleActionPending = false;
-        executorPaused = false;
-        executorMessage = reason;
+        raphaelCancel?.Dispose();
+        raphaelCancel = new CancellationTokenSource();
+        raphaelResult = null;
         raphaelTracker.Reset();
-        chatReader.ClearActionObservations();
+        raphaelRecipeKey = lastRecipeKey;
+        raphaelCacheKey = cacheKey;
+        raphaelStatus = "Calculando...";
+        var request = new RaphaelBridge.Request(raphaelPath, tableId,
+            state.MaxProgress, state.MaxQuality, state.MaxDurability,
+            level, craftsmanship, control, state.MaxCp, state.Quality,
+            false, raphaelManipulation);
+        raphaelTask = RaphaelBridge.SolveAsync(request, raphaelCancel.Token);
     }
 
     // v0.9.13: consultas pesadas executadas somente sob demanda, nunca a cada frame.
@@ -1070,28 +1024,6 @@ ImGui.Spacing();
     private unsafe void DrawActionAvailabilityProbe()
     {
         ImGui.Separator();
-        if (ImGui.CollapsingHeader("Historico de paradas do executor (v0.9.40)"))
-        {
-            ImGui.TextWrapped("Ultima parada: " + executorStopReason);
-            ImGui.TextWrapped("Evento que sugeriu ressincronizacao: " + raphaelTracker.ResyncEventDiagnostic);
-            if (ImGui.TreeNode("Eventos recentes do chat"))
-            {
-                ImGui.TextWrapped(raphaelTracker.RecentChatDiagnostic);
-                ImGui.TreePop();
-            }
-            string history = string.Join("\\n", executorTransitionLog);
-            ImGui.TextWrapped(history.Length == 0 ? "Nenhuma transicao registrada." : history);
-            if (ImGui.Button("Copiar historico de paradas"))
-                ImGui.SetClipboardText("Ultima parada: " + executorStopReason + "\n" + history +
-                    "\nEvento de resync: " + raphaelTracker.ResyncEventDiagnostic +
-                    "\nEventos recentes: " + raphaelTracker.RecentChatDiagnostic);
-        }
-        if (ImGui.CollapsingHeader("Ultima tentativa do executor (v0.9.40)"))
-        {
-            ImGui.TextWrapped(actionAttemptDiagnostics);
-            if (ImGui.Button("Copiar diagnostico da tentativa"))
-                ImGui.SetClipboardText(actionAttemptDiagnostics);
-        }
         ImGui.Text("ACTIONMANAGER - STATUS BRUTO (v0.9.40)");
         ImGui.TextDisabled("Consulta somente ao clicar. Nenhuma habilidade e executada.");
         if (ImGui.Button("Consultar status das habilidades (uma vez)"))
@@ -1224,358 +1156,6 @@ ImGui.Spacing();
     // na comparacao da rotacao. Alias explicitos evitam correspondencias vagas.
     private static string NormalizeActionName(string value) =>
         RaphaelMacroFormatter.NormalizeForLookup(value);
-
-    private void UpdateExecutorMonitor()
-    {
-        if (!executorMonitoring) return;
-        if (Plugin.ClientState.TerritoryType != 1319 ||
-            executorRecipeKey != lastRecipeKey || !raphaelTracker.Active)
-        {
-            RecordExecutorTransition("Monitor interrompido: sintese ou rastreador indisponivel.");
-            executorMonitoring = false;
-            automaticMode = false;
-            automaticWasStarted = false;
-            executorMessage = "Monitor interrompido: sintese ou rastreador indisponivel.";
-            return;
-        }
-        if (raphaelTracker.Diverged || raphaelTracker.NeedsResync)
-        {
-            RecordExecutorTransition("Monitor interrompido: possivel divergencia. " +
-                raphaelTracker.ResyncEventDiagnostic);
-            executorMonitoring = false;
-            automaticMode = false;
-            automaticWasStarted = false;
-            executorMessage = "Monitor interrompido: possivel divergencia. Verifique o jogo.";
-        }
-        else if (raphaelTracker.Finished)
-        {
-            RecordExecutorTransition("Sequencia observada como concluida.");
-            executorMonitoring = false;
-            automaticMode = false;
-            executorMessage = "Sequencia observada como concluida. Confirme o resultado no jogo.";
-        }
-    }
-
-    private void DrawExecutorMonitor(string[] actions, CraftingState state)
-    {
-        if (showAdvancedPanels)
-            ImGui.TextDisabled("Execucao experimental: uma habilidade por confirmacao.");
-        bool atStart = state.Progress == 0 && state.Quality == 0 &&
-            state.Durability == state.MaxDurability && state.Cp == state.MaxCp;
-        bool canStart = atStart && actions.Length > 0 && !executorMonitoring &&
-            !raphaelTracker.Active && lastRecipeKey.Length > 0 &&
-            raphaelRecipeKey == lastRecipeKey && raphaelResult is { Success: true } &&
-            Plugin.ClientState.TerritoryType == 1319;
-        if (!canStart) ImGui.BeginDisabled();
-        if (ImGui.Button(T("Iniciar automatico"), new Vector2(-1, 32)))
-        {
-            chatReader.ClearActionObservations();
-            raphaelTracker.Start(lastRecipeKey, actions, state);
-            executorRecipeKey = lastRecipeKey;
-            executorMonitoring = true;
-            executorPaused = false;
-            executorTransitionLog.Clear();
-            executorStopReason = "Execucao iniciada; nenhuma parada registrada.";
-            singleActionSafetyLock = false;
-            singleActionPending = false;
-            trainedPerfectionConfirmationPending = false;
-            trainedPerfectionObservedFrames = 0;
-            singleActionConfirmedCount = 0;
-            automaticMode = true;
-            automaticWasStarted = true;
-            automaticNextSendAt = DateTime.UtcNow.AddSeconds(AutomaticStepDelaySeconds);
-            automaticLastState = "Monitor e automatico iniciados em um clique.";
-            singleActionReport = "Aguardando intervalo antes da primeira habilidade.";
-            actionAttemptDiagnostics = "Nova execucao iniciada; nenhuma habilidade enviada ainda.";
-            executorMessage = "Execucao automatica ativa: cada acao requer confirmacao.";
-        }
-        if (!canStart) ImGui.EndDisabled();
-        // Apenas espacamento entre Iniciar e Pausar/Parar.
-        // Evita uma linha horizontal atravessando os botoes.
-        ImGui.Spacing();
-        if (!canStart && !executorMonitoring && !raphaelTracker.Finished && showAdvancedPanels)
-            ImGui.TextDisabled("Disponivel apenas no passo 1, com sintese aberta e rotacao Raphael valida.");
-        if (executorMonitoring)
-        {
-            if (singleActionSafetyLock) ImGui.BeginDisabled();
-            // Divide a largura da coluna igualmente entre Pausar e Parar.
-            float controlWidth = Math.Max(80f,
-                (ImGui.GetContentRegionAvail().X - ImGui.GetStyle().ItemSpacing.X) / 2f);
-            if (ImGui.Button(
-                executorPaused ? "Continuar" : "Pausar",
-                new Vector2(controlWidth, 30f)))
-            {
-                executorPaused = !executorPaused;
-                executorMessage = executorPaused ? "Monitor pausado." : "Monitor retomado.";
-                automaticLastState = executorMessage;
-                if (!executorPaused && automaticMode)
-                    automaticNextSendAt = DateTime.UtcNow.AddSeconds(AutomaticStepDelaySeconds);
-            }
-            if (singleActionSafetyLock) ImGui.EndDisabled();
-            ImGui.SameLine();
-            if (ImGui.Button(T("Parar"), new Vector2(controlWidth, 30f)))
-            {
-                RecordExecutorTransition("Parada solicitada pelo usuario.");
-                executorMonitoring = false;
-                automaticMode = false;
-                automaticWasStarted = false;
-                automaticLastState = "Interrompido pelo usuario.";
-                singleActionPending = false;
-                raphaelTracker.Reset();
-                chatReader.ClearActionObservations();
-                executorMessage = "Monitor encerrado pelo usuario.";
-            }
-        }
-        if (raphaelTracker.Active && executorRecipeKey == lastRecipeKey)
-        {
-            int step = Math.Clamp(raphaelTracker.Step, 0, actions.Length);
-            ImGui.Text($"{step}/{actions.Length} habilidades confirmadas");
-            if (!raphaelTracker.Finished)
-                ImGui.TextWrapped($"Proxima habilidade: {raphaelTracker.NextAction}");
-        }
-        string executionState = singleActionSafetyLock ? "BLOQUEADO - requer nova sintese"
-            : singleActionPending ? "AGUARDANDO CONFIRMACAO"
-            : executorPaused ? "PAUSADO"
-            : automaticMode ? "AUTOMATICO - aguardando proximo envio"
-            : raphaelTracker.Finished ? "SEQUENCIA CONFIRMADA"
-            : executorMonitoring ? "MONITOR ATIVO - automatico desligado"
-            : "PARADO";
-        ImGui.TextWrapped("Estado: " + executionState);
-        if (!automaticMode && !singleActionPending && raphaelTracker.Active && !raphaelTracker.Finished)
-            ImGui.TextWrapped("Ultima parada: " + executorStopReason);
-        if (raphaelTracker.Finished && showAdvancedPanels)
-            ImGui.TextWrapped("Ultima fabricacao: rotacao confirmada. Confira o resultado no jogo.");
-        if (showAdvancedPanels) ImGui.Checkbox("Mostrar detalhes do executor", ref showExecutorDetails);
-        if (showAdvancedPanels && showExecutorDetails)
-        {
-            ImGui.TextWrapped("Ultimo evento: " + automaticLastState);
-            ImGui.TextWrapped("Monitor: " + executorMessage);
-            ImGui.TextDisabled("Pausar ou parar impede novos envios, mas nao cancela uma acao ja solicitada.");
-            ImGui.TextDisabled($"Acoes confirmadas pelo teste: {singleActionConfirmedCount}");
-            ImGui.TextWrapped(singleActionReport);
-        }
-        if (automaticMode)
-        {
-            ImGui.Spacing();
-
-if (ImGui.Button(
-    T("Desativar automatico"),
-    new Vector2(-1f, 30f)))
-            {
-                RecordExecutorTransition("Automatico desativado pelo usuario.");
-                automaticMode = false;
-                automaticWasStarted = false;
-                automaticLastState = "Automatico desativado manualmente.";
-                singleActionReport = "Automatico desativado: nenhum novo envio sera iniciado.";
-            }
-        }
-        if (showAdvancedPanels && ImGui.CollapsingHeader("Controles avancados de teste"))
-        {
-            bool canSend = executorMonitoring && !executorPaused && !automaticMode &&
-                !singleActionPending && !singleActionSafetyLock && raphaelTracker.Active &&
-                !raphaelTracker.Finished && !raphaelTracker.Diverged &&
-                !raphaelTracker.NeedsResync && executorRecipeKey == lastRecipeKey;
-            if (!canSend) ImGui.BeginDisabled();
-            if (ImGui.Button("Executar proxima habilidade (TESTE)"))
-                TrySendSingleAction(actions);
-            if (!canSend) ImGui.EndDisabled();
-            ImGui.TextDisabled($"Acoes confirmadas nesta execucao: {singleActionConfirmedCount}");
-        }
-        if (singleActionSafetyLock) ImGui.TextColored(new Vector4(1f, .4f, .3f, 1f), "BLOQUEIO DE SEGURANCA: pare o monitor e inicie uma nova fabricacao.");
-    }
-
-    // Resolve the effect from Lumina rather than hardcoding an unverified status ID.
-    // A unique status ID is required. Failure means the ordinary timeout lock remains.
-    private uint ResolveTrainedPerfectionStatusId()
-    {
-        var sheet = Plugin.DataManager.GetExcelSheet<Lumina.Excel.Sheets.Status>();
-        if (sheet is null) return 0;
-        uint found = 0;
-        foreach (var row in sheet)
-        {
-            if (NormalizeActionName(row.Name.ToString()) != "TRAINEDPERFECTION") continue;
-            if (found != 0) return 0;
-            found = row.RowId;
-        }
-        return found;
-    }
-
-    private bool HasCraftingStatus(uint statusId)
-    {
-        if (statusId == 0) return false;
-        var player = Plugin.ObjectTable.LocalPlayer;
-        if (player is null) return false;
-        foreach (var status in player.StatusList)
-            if (status.StatusId == statusId) return true;
-        return false;
-    }
-
-    private void CheckTrainedPerfectionConfirmation(CraftingState state)
-    {
-        if (!singleActionPending || !trainedPerfectionConfirmationPending ||
-            !executorMonitoring || executorPaused || singleActionSafetyLock ||
-            !raphaelTracker.Active || raphaelTracker.Diverged || raphaelTracker.NeedsResync ||
-            raphaelTracker.Step != singleActionStep ||
-            trainedPerfectionStatusId == 0 || !trainedPerfectionBuffWasAbsent)
-            return;
-        var player = Plugin.ObjectTable.LocalPlayer;
-        if (player is null || !HasCraftingStatus(trainedPerfectionStatusId))
-        {
-            trainedPerfectionObservedFrames = 0;
-            return;
-        }
-        // Trained Perfection costs 0 CP. Confirm only a newly observed,
-        // persistent buff following our own accepted UseAction request.
-        // The tracker still rejects divergent or resync-required states.
-        if (trainedPerfectionObservedFrames++ == 0)
-        {
-            trainedPerfectionObservedAt = DateTime.UtcNow;
-            return;
-        }
-        if ((DateTime.UtcNow - trainedPerfectionObservedAt).TotalMilliseconds < 250)
-            return;
-        // A unique newly applied status is action-specific evidence for this
-        // one zero-CP action. Never apply this rule to other actions.
-        if (raphaelTracker.ConfirmVerifiedStatus(state, "Trained Perfection"))
-        {
-            trainedPerfectionConfirmationPending = false;
-            actionAttemptDiagnostics +=
-                $"\nConfirmacao complementar: status ID {trainedPerfectionStatusId} apareceu " +
-                "apos o envio e permaneceu estavel (habilidade de 0 CP).";
-        }
-    }
-
-    private unsafe void TrySendSingleAction(string[] actions)
-    {
-        if (!executorMonitoring || executorPaused || singleActionPending || singleActionSafetyLock ||
-            !raphaelTracker.Active || raphaelTracker.Finished ||
-            raphaelTracker.Diverged || raphaelTracker.NeedsResync ||
-            Plugin.ClientState.TerritoryType != 1319 ||
-            executorRecipeKey != lastRecipeKey ||
-            raphaelRecipeKey != lastRecipeKey ||
-            raphaelResult is not { Success: true })
-        {
-            singleActionReport = "[BLOQUEADO] Monitor, rotacao ou estado invalido.";
-            return;
-        }
-        var addon = Plugin.GameGui.GetAddonByName("Synthesis");
-        if (addon.IsNull || !addon.IsReady || !addon.IsVisible ||
-            !SynthesisReader.TryRead(addon, out var current))
-        {
-            singleActionReport = "[BLOQUEADO] Sintese nao esta ativa.";
-            return;
-        }
-        int step = raphaelTracker.Step;
-        if (step < 0 || step >= actions.Length ||
-            NormalizeActionName(raphaelTracker.NextAction) != NormalizeActionName(actions[step]))
-        {
-            singleActionReport = "[BLOQUEADO] Proximo passo inconsistente.";
-            return;
-        }
-        try
-        {
-            string wanted = NormalizeActionName(actions[step]);
-            if (!RaphaelMacroFormatter.IsKnownAction(actions[step]))
-            {
-                singleActionReport = $"[BLOQUEADO] Habilidade fora do catalogo: {actions[step]}.";
-                actionAttemptDiagnostics = singleActionReport + " Nenhuma acao enviada.";
-                return;
-            }
-            actionAttemptDiagnostics = $"Instante UTC: {DateTime.UtcNow:O}\n" +
-                $"Profissao ID: {Plugin.PlayerState.ClassJob.RowId}; nivel: {Plugin.PlayerState.Level}\n" +
-                $"Passo: {step + 1}/{actions.Length}; habilidade: {actions[step]}\n" +
-                $"Sintese: progresso={current.Progress}/{current.MaxProgress}; " +
-                $"qualidade={current.Quality}; durabilidade={current.Durability}/{current.MaxDurability}\n" +
-                $"Chave de busca: {wanted}\nAcao ainda nao enviada.";
-            int jobId = (int)Plugin.PlayerState.ClassJob.RowId;
-            int level = (int)Plugin.PlayerState.Level;
-            var candidates = new List<(uint Id, FFXIVClientStructs.FFXIV.Client.Game.ActionType Type, int Level)>();
-            var general = Plugin.DataManager.GetExcelSheet<Lumina.Excel.Sheets.Action>();
-            var crafting = Plugin.DataManager.GetExcelSheet<Lumina.Excel.Sheets.CraftAction>();
-            if (general is not null)
-                foreach (var row in general)
-                    if (NormalizeActionName(row.Name.ToString()) == wanted &&
-                        TryGetJobId(row, out int rowJob) && rowJob == jobId)
-                        candidates.Add((row.RowId, FFXIVClientStructs.FFXIV.Client.Game.ActionType.Action, ReadRequiredLevel(row)));
-            if (crafting is not null)
-                foreach (var row in crafting)
-                    if (NormalizeActionName(row.Name.ToString()) == wanted &&
-                        TryGetJobId(row, out int rowJob) && rowJob == jobId)
-                        candidates.Add((row.RowId, FFXIVClientStructs.FFXIV.Client.Game.ActionType.CraftAction, ReadRequiredLevel(row)));
-            actionAttemptDiagnostics += $"\nCandidatos de ID: {candidates.Count}.";
-            if (candidates.Count == 1)
-                actionAttemptDiagnostics += $" Tipo={candidates[0].Type}; ID={candidates[0].Id}; nivel exigido={candidates[0].Level}.";
-            if (candidates.Count != 1 || candidates[0].Level < 1 || candidates[0].Level > level)
-            {
-                actionAttemptDiagnostics += "\nBloqueio: ID ausente/ambiguo ou nivel insuficiente; UseAction NAO chamado.";
-                singleActionReport = "[BLOQUEADO] ID ambiguo, ausente ou nivel insuficiente.";
-                return;
-            }
-            var candidate = candidates[0];
-            var manager = FFXIVClientStructs.FFXIV.Client.Game.ActionManager.Instance();
-            if (manager == null)
-            {
-                actionAttemptDiagnostics += "\nBloqueio: ActionManager nulo; UseAction NAO chamado.";
-                singleActionReport = "[BLOQUEADO] ActionManager indisponivel.";
-                return;
-            }
-            uint status = manager->GetActionStatus(candidate.Type, candidate.Id);
-            actionAttemptDiagnostics += $"\nGetActionStatus antes do envio: {status}.";
-            if (status != 0)
-            {
-                actionAttemptDiagnostics += "\nBloqueio: status diferente de zero; UseAction NAO chamado.";
-                singleActionReport = $"[BLOQUEADO] {actions[step]} status {status}; nenhuma acao enviada.";
-                return;
-            }
-            // Only Trained Perfection uses a second, independently observed signal.
-            trainedPerfectionConfirmationPending = false;
-            trainedPerfectionObservedFrames = 0;
-            if (wanted == "TRAINEDPERFECTION")
-            {
-                trainedPerfectionStatusId = ResolveTrainedPerfectionStatusId();
-                trainedPerfectionBuffWasAbsent = trainedPerfectionStatusId != 0 &&
-                    Plugin.ObjectTable.LocalPlayer is not null &&
-                    !HasCraftingStatus(trainedPerfectionStatusId);
-                actionAttemptDiagnostics +=
-                    $"\nEfeito Trained Perfection: status ID={trainedPerfectionStatusId}; " +
-                    $"ausente antes={trainedPerfectionBuffWasAbsent}; habilidade de 0 CP.";
-            }
-            actionStatusesBefore = new HashSet<uint>();
-            var statusPlayer = Plugin.ObjectTable.LocalPlayer;
-            if (statusPlayer is not null)
-                foreach (var effect in statusPlayer.StatusList)
-                    if (effect.StatusId != 0) actionStatusesBefore.Add(effect.StatusId);
-            actionNameForStatusDiagnostic = actions[step];
-            actionAttemptDiagnostics +=
-                $"\nSnapshot de status anterior: {actionStatusesBefore.Count} efeito(s) ativo(s).";
-            // UseAction retorna se o cliente aceitou a solicitacao; nao prova a execucao.
-            bool accepted = manager->UseAction(candidate.Type, candidate.Id);
-            actionAttemptDiagnostics += $"\nUseAction chamado uma vez. Retorno: {accepted}.";
-            if (!accepted)
-            {
-                singleActionReport = $"[FALHOU] UseAction recusou {actions[step]}; nenhuma repeticao automatica.";
-                executorPaused = true;
-                singleActionSafetyLock = true;
-                return;
-            }
-            actionAttemptDiagnostics += "\nAguardando confirmacao do rastreador (sem reenvio automatico).";
-            singleActionPending = true;
-            trainedPerfectionConfirmationPending = wanted == "TRAINEDPERFECTION" &&
-                trainedPerfectionStatusId != 0 && trainedPerfectionBuffWasAbsent;
-            automaticLastState = $"Habilidade solicitada: {actions[step]}. Aguardando confirmacao.";
-            singleActionStep = step;
-            singleActionSentAt = DateTime.UtcNow;
-            singleActionReport = $"[ENVIADO] {actions[step]} ({candidate.Type}, {candidate.Id}). Aguardando confirmacao pelo chat.";
-        }
-        catch (Exception ex)
-        {
-            actionAttemptDiagnostics += $"\nExcecao: {ex.GetType().Name}: {ex.Message}.";
-            executorPaused = true;
-            singleActionSafetyLock = true;
-            automaticMode = false;
-            singleActionReport = "[ERRO] " + ex.GetType().Name + ": " + ex.Message;
-        }
-    }
 
     private void UpdateRaphaelTracking(CraftingState state)
     {
@@ -2185,8 +1765,8 @@ if (ImGui.Button(
         raphaelCacheKey = "";
         lastAutomaticCacheLookupKey = "";
         raphaelTracker.Reset();
-        executorMonitoring = false;
-        executorPaused = false;
+        autoSolveKey = "";
+        autoRunHandled = false;
         lastRecipeKey = "";
         lastAutoPlanKey = "";
         lastGainLookupKey = "";

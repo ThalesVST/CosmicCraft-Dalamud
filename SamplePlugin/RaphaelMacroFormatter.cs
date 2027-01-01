@@ -4,7 +4,7 @@ using System.Linq;
 
 namespace SamplePlugin;
 
-// Apenas geracao de texto para o editor de macros. Nao executa comandos.
+// Geracao de texto da macro e tempos de espera usados pelo MacroRunner.
 public static class RaphaelMacroFormatter
 {
     public sealed record Result(bool Success, string Error, string[] Parts);
@@ -106,6 +106,12 @@ public static class RaphaelMacroFormatter
 
     public static bool IsKnownAction(string? value) =>
         CanonicalAliases.ContainsKey(StripActionName(value));
+
+    public static int WaitFor(string action)
+    {
+        string key = NormalizeForLookup(action);
+        return Skills.Values.First(v => NormalizeForLookup(v.Name) == key).Wait;
+    }
 
     public static Result Build(string[] actions)
     {

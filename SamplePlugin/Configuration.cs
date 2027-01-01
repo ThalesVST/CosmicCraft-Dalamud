@@ -11,6 +11,9 @@ public class Configuration : IPluginConfiguration
 
     public bool AutoOpenOnMissionStart { get; set; } = true;
 
+    public bool AutoGenerate { get; set; } = true;
+    public bool AutoExecute { get; set; } = false;
+
     public bool IsConfigWindowMovable { get; set; } = true;
     public bool SomePropertyToBeSavedAndWithADefault { get; set; } = true;
 
