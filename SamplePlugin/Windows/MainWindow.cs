@@ -104,7 +104,7 @@ public class MainWindow : Window, IDisposable
     private string autoSolveKey = "";
     private bool autoRunHandled;
 
-    public MainWindow(Plugin plugin) : base("CosmicCraft v0.9.44.0###CosmicCraftMain")
+    public MainWindow(Plugin plugin) : base("CosmicCraft v0.9.45.0###CosmicCraftMain")
     {
         owner = plugin;
         macroRunner = new MacroRunner(TryUseCraftingAction);
@@ -150,7 +150,7 @@ ImGui.TextDisabled("  |  Cosmic Exploration");
 ImGui.Spacing();
 ImGui.Separator();
 ImGui.Spacing();
-        bool inCosmic = Plugin.ClientState.TerritoryType == 1319;
+        bool inCosmic = CosmicTerritories.Contains(Plugin.ClientState.TerritoryType);
         if (!inCosmic)
             ImGui.TextDisabled(T("Entre na Cosmic Exploration para utilizar o plugin."));
 
@@ -383,7 +383,7 @@ ImGui.Spacing();
                 }
             }
             ImGui.SameLine();
-            ImGui.TextDisabled("CosmicCraft v0.9.44.0");
+            ImGui.TextDisabled("CosmicCraft v0.9.45.0");
         }
         ImGui.Separator();
         if (ImGui.CollapsingHeader(T("Raphael e qualidade")))
@@ -711,7 +711,7 @@ ImGui.Spacing();
     public void UpdateMonitoringFrame()
     {
         var addon = Plugin.GameGui.GetAddonByName("Synthesis");
-        if (Plugin.ClientState.TerritoryType != 1319 || addon.IsNull || !addon.IsReady ||
+        if (!CosmicTerritories.Contains(Plugin.ClientState.TerritoryType) || addon.IsNull || !addon.IsReady ||
             !addon.IsVisible || !SynthesisReader.TryRead(addon, out var data))
         {
             macroRunner.Stop("Macro encerrada: a sintese foi fechada.");
@@ -1029,7 +1029,7 @@ ImGui.Spacing();
         if (ImGui.Button("Consultar status das habilidades (uma vez)"))
         {
             availabilityReport.Clear();
-            if (Plugin.ClientState.TerritoryType != 1319)
+            if (!CosmicTerritories.Contains(Plugin.ClientState.TerritoryType))
             {
                 availabilityReport.Add("[BLOQUEADO] Fora da Cosmic Exploration.");
             }

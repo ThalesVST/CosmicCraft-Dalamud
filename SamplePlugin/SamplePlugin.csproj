@@ -2,7 +2,7 @@
 <Project Sdk="Dalamud.NET.Sdk/15.0.0">
   <PropertyGroup>
   <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <Version>0.9.44.0</Version>
+    <Version>0.9.45.0</Version>
     <IconUrl>https://raw.githubusercontent.com/ThalesVST/CosmicCraft-Dalamud/main/images/icon.png</IconUrl>
     <Author>CosmicCraft</Author>
     <Name>CosmicCraft</Name>

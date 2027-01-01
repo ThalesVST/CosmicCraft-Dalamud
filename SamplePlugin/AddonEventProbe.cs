@@ -80,7 +80,7 @@ public event Action? CosmicMissionOpened;
         $"[CosmicCraft] WKSMission PostSetup detectado. " +
         $"Territorio={Plugin.ClientState.TerritoryType}");
 
-    if (Plugin.ClientState.TerritoryType == 1319)
+    if (CosmicTerritories.Contains(Plugin.ClientState.TerritoryType))
     {
         Plugin.Log.Information(
             "[CosmicCraft] Enviando evento CosmicMissionOpened.");

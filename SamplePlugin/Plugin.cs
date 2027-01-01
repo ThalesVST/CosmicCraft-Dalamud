@@ -109,7 +109,7 @@ public sealed class Plugin : IDalamudPlugin
     if (!Configuration.AutoOpenOnMissionStart)
         return;
 
-    if (ClientState.TerritoryType != 1319)
+    if (!CosmicTerritories.Contains(ClientState.TerritoryType))
         return;
 
     mainWindow.IsOpen = true;
