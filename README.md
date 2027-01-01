@@ -2,13 +2,14 @@
 
 **A crafting assistant for Final Fantasy XIV's Cosmic Exploration, built as a community Dalamud plugin. -created with AI**
 
-**Current release:** [v0.9.44.0](https://github.com/ThalesVST/CosmicCraft-Dalamud/releases/tag/v0.9.44.0) · [Português abaixo](#português)
+**Current release:** [v0.9.45.0](https://github.com/ThalesVST/CosmicCraft-Dalamud/releases/tag/v0.9.45.0) · [Português abaixo](#português)
 
 > Unofficial third-party plugin. Not affiliated with or endorsed by Square Enix or the Dalamud project.
 
 ## Features
 
 - In-game crafting assistant for **Cosmic Exploration**
+- Supports all four zones: Sinus Ardorum, Phaenna, Oizys, and Auxesia
 - Crafting macro generation
 - Support for all crafting jobs
 - Quality-focused crafting strategy
@@ -77,11 +78,12 @@ This is an unofficial community plugin. Third-party tools and automation may vio
 
 **CosmicCraft** é um assistente de crafting para a **Exploração Cósmica (Cosmic Exploration)** de Final Fantasy XIV, desenvolvido como plugin comunitário para Dalamud.
 
-**Versão atual:** [v0.9.44.0](https://github.com/ThalesVST/CosmicCraft-Dalamud/releases/tag/v0.9.44.0)
+**Versão atual:** [v0.9.45.0](https://github.com/ThalesVST/CosmicCraft-Dalamud/releases/tag/v0.9.45.0)
 
 ### Funcionalidades
 
 - Interface dentro do jogo, voltada à Exploração Cósmica
+- Suporte aos quatro mapas: Sinus Ardorum, Phaenna, Oizys e Auxesia
 - Geração de macros de crafting
 - Suporte a todas as profissões de criação
 - Estratégia focada em qualidade
