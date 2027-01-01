@@ -2,7 +2,7 @@
 
 **A crafting assistant for Final Fantasy XIV's Cosmic Exploration, built as a community Dalamud plugin. -created with AI**
 
-**Current release:** [v0.9.42.0](https://github.com/ThalesVST/CosmicCraft-Dalamud/releases/tag/v0.9.42.0) · [Português abaixo](#português)
+**Current release:** [v0.9.44.0](https://github.com/ThalesVST/CosmicCraft-Dalamud/releases/tag/v0.9.44.0) · [Português abaixo](#português)
 
 > Unofficial third-party plugin. Not affiliated with or endorsed by Square Enix or the Dalamud project.
 
@@ -77,7 +77,7 @@ This is an unofficial community plugin. Third-party tools and automation may vio
 
 **CosmicCraft** é um assistente de crafting para a **Exploração Cósmica (Cosmic Exploration)** de Final Fantasy XIV, desenvolvido como plugin comunitário para Dalamud.
 
-**Versão atual:** [v0.9.42.0](https://github.com/ThalesVST/CosmicCraft-Dalamud/releases/tag/v0.9.42.0)
+**Versão atual:** [v0.9.44.0](https://github.com/ThalesVST/CosmicCraft-Dalamud/releases/tag/v0.9.44.0)
 
 ### Funcionalidades
 
